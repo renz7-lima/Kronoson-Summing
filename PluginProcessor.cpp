@@ -7,29 +7,21 @@ KronosonSummingAudioProcessor::KronosonSummingAudioProcessor()
                      .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "Parameters", createParameterLayout())
 {
-    oversampling = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR);
     initPresets();
 }
 
 void KronosonSummingAudioProcessor::initPresets()
 {
     presets = {
-        // --- MASTER BUS ---
         { "MASTER BUS",     "01. Init Console Bus",        0, 0.25f, 0.30f, 0.15f, 1.00f, true },
-        { "MASTER BUS",     "02. Warm Iron Mastering",     0, 0.45f, 0.35f, 0.25f, 1.00f, true },
-        { "MASTER BUS",     "03. Hybrid Air Wide Master",  2, 0.35f, 0.50f, 0.10f, 1.00f, true },
-
-        // --- RAP / TRAP MIX ---
-        { "RAP / TRAP",     "04. Heavy 808 & Trap Glue",   1, 0.60f, 0.40f, 0.20f, 1.00f, true },
-        { "RAP / TRAP",     "05. Boom Bap Copper Console", 0, 0.65f, 0.45f, 0.55f, 1.00f, true },
-
-        // --- R&B / VOCAL BUS ---
-        { "R&B / VOCAL",    "06. Silky R&B Vocal Bus",     0, 0.50f, 0.35f, 0.40f, 1.00f, true },
-        { "R&B / VOCAL",    "07. Modern Crisp Pop/R&B",    2, 0.40f, 0.45f, 0.15f, 1.00f, true },
-
-        // --- DRUM & BASS BUS ---
-        { "DRUM & BASS",    "08. Discrete Drum Bus Punch", 1, 0.70f, 0.30f, 0.25f, 1.00f, true },
-        { "DRUM & BASS",    "09. Sub & 808 Iron Weight",   0, 0.75f, 0.20f, 0.35f, 1.00f, true }
+        { "MASTER BUS",     "02. Warm Iron Mastering",     0, 0.50f, 0.35f, 0.25f, 1.00f, true },
+        { "MASTER BUS",     "03. Hybrid Air Wide Master",  2, 0.40f, 0.55f, 0.10f, 1.00f, true },
+        { "RAP / TRAP",     "04. Heavy 808 & Trap Glue",   1, 0.65f, 0.45f, 0.20f, 1.00f, true },
+        { "RAP / TRAP",     "05. Boom Bap Copper Console", 0, 0.70f, 0.50f, 0.55f, 1.00f, true },
+        { "R&B / VOCAL",    "06. Silky R&B Vocal Bus",     0, 0.55f, 0.40f, 0.40f, 1.00f, true },
+        { "R&B / VOCAL",    "07. Modern Crisp Pop/R&B",    2, 0.45f, 0.50f, 0.15f, 1.00f, true },
+        { "DRUM & BASS",    "08. Discrete Drum Bus Punch", 1, 0.75f, 0.35f, 0.25f, 1.00f, true },
+        { "DRUM & BASS",    "09. Sub & 808 Iron Weight",   0, 0.80f, 0.25f, 0.35f, 1.00f, true }
     };
 }
 
@@ -85,12 +77,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout KronosonSummingAudioProcesso
 
 void KronosonSummingAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    oversampling->initProcessing (samplesPerBlock);
-
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
-    spec.maximumBlockSize = samplesPerBlock;
-    spec.numChannels = getTotalNumOutputChannels();
+    spec.maximumBlockSize = (juce::uint32) juce::jmax (samplesPerBlock, 4096);
+    spec.numChannels = 2;
 
     cableLowPass.prepare (spec);
     cableLowPass.reset();
@@ -98,8 +88,7 @@ void KronosonSummingAudioProcessor::prepareToPlay (double sampleRate, int sample
     topologyToneFilter.prepare (spec);
     topologyToneFilter.reset();
 
-    // Filtro inductivo de diafonía (los agudos y medios-altos se filtran entre pistas adyacentes)
-    auto xtalkCoeffs = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, 2400.0f, 0.65f);
+    auto xtalkCoeffs = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, 2200.0f, 0.65f);
     crosstalkBandPassL.coefficients = xtalkCoeffs;
     crosstalkBandPassR.coefficients = xtalkCoeffs;
     crosstalkBandPassL.reset();
@@ -118,16 +107,16 @@ void KronosonSummingAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
     int numSamples  = buffer.getNumSamples();
     int numChannels = buffer.getNumChannels();
 
-    if (numChannels < 2)
+    if (numChannels < 2 || numSamples <= 0)
         return;
 
-    // Medir entrada L/R
     float inL = buffer.getRMSLevel (0, 0, numSamples);
     float inR = buffer.getRMSLevel (1, 0, numSamples);
     inputDbL.store (juce::Decibels::gainToDecibels (inL, -60.0f));
     inputDbR.store (juce::Decibels::gainToDecibels (inR, -60.0f));
 
-    bool isBypassed = *apvts.getRawParameterValue ("BYPASS") > 0.5f;
+    // Si BYPASS está activo, dejar pasar el audio limpio sin alterar nada
+    bool isBypassed = apvts.getRawParameterValue ("BYPASS")->load() > 0.5f;
     if (isBypassed)
     {
         outputDbL.store (inputDbL.load());
@@ -136,35 +125,27 @@ void KronosonSummingAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
         return;
     }
 
-    int topologyIdx = static_cast<int> (*apvts.getRawParameterValue ("TOPOLOGY"));
-    float drive     = *apvts.getRawParameterValue ("DRIVE");
-    float crosstalk = *apvts.getRawParameterValue ("CROSSTALK");
-    float cable     = *apvts.getRawParameterValue ("CABLE");
-    float output    = *apvts.getRawParameterValue ("OUTPUT");
-    bool isAutoGain = *apvts.getRawParameterValue ("AUTO_GAIN") > 0.5f;
+    int topologyIdx = static_cast<int> (apvts.getRawParameterValue ("TOPOLOGY")->load());
+    float drive     = apvts.getRawParameterValue ("DRIVE")->load();
+    float crosstalk = apvts.getRawParameterValue ("CROSSTALK")->load();
+    float cable     = apvts.getRawParameterValue ("CABLE")->load();
+    float output    = apvts.getRawParameterValue ("OUTPUT")->load();
+    bool isAutoGain = apvts.getRawParameterValue ("AUTO_GAIN")->load() > 0.5f;
 
     double sr = getSampleRate();
+    if (sr <= 0.0) sr = 44100.0;
 
-    // 1. Capacitancia de cableado interno (28 kHz en cable corto -> 14.5 kHz en mazo largo de cobre)
-    float cableCutoff = juce::jmap (cable, 28000.0f, 14500.0f);
-    *cableLowPass.state = *juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, cableCutoff, 0.68f);
+    // 1. Capacitancia de cableado interno (22 kHz -> 5.5 kHz)
+    float cableCutoff = juce::jmap (cable, 22000.0f, 5500.0f);
+    *cableLowPass.state = *juce::dsp::IIR::Coefficients<float>::makeLowPass (sr, cableCutoff, 0.707f);
 
-    // 2. Curva acústica pasiva de cada topología (sin comprimir)
+    // 2. Curva acústica pasiva de cada topología
     if (topologyIdx == 0)
-    {
-        // IRON CLASS-A (Neve 5315): Peso magnético en 55 Hz y suavizado sutil en agudos
-        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makeLowShelf (sr, 55.0f, 0.7f, 1.0f + drive * 0.14f);
-    }
+        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makeLowShelf (sr, 65.0f, 0.7f, 1.0f + drive * 0.45f);
     else if (topologyIdx == 1)
-    {
-        // DISCRETE PUNCH (API 2520): Presencia frontal en medios-altos (1.8 kHz)
-        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter (sr, 1800.0f, 0.8f, 1.0f + drive * 0.10f);
-    }
+        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter (sr, 1800.0f, 0.75f, 1.0f + drive * 0.38f);
     else
-    {
-        // HYBRID AIR (SSL 4000): Aire sedoso en 12 kHz
-        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makeHighShelf (sr, 12000.0f, 0.7f, 1.0f + drive * 0.12f);
-    }
+        *topologyToneFilter.state = *juce::dsp::IIR::Coefficients<float>::makeHighShelf (sr, 10000.0f, 0.7f, 1.0f + drive * 0.42f);
 
     juce::dsp::AudioBlock<float> block (buffer);
     juce::dsp::ProcessContextReplacing<float> context (block);
@@ -172,61 +153,46 @@ void KronosonSummingAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
     cableLowPass.process (context);
     topologyToneFilter.process (context);
 
-    // 3. Diafonía física inductiva entre canales L y R + Tolerancias asimétricas de componentes
+    // 3. Diafonía física L/R + Saturación no lineal de circuito
     auto* dataL = buffer.getWritePointer (0);
     auto* dataR = buffer.getWritePointer (1);
-    float xtalkAmount = crosstalk * 0.085f; // Calibrado para anchura 3D real sin perder centro mono
+
+    float xtalkAmount  = crosstalk * 0.22f;
+    float preDriveGain = 1.0f + drive * 4.5f;
+    float autoComp     = isAutoGain ? (1.0f / std::pow (preDriveGain, 0.65f)) : 1.0f;
+    float totalOutGain = autoComp * output;
 
     for (int i = 0; i < numSamples; ++i)
     {
         float l = dataL[i] * leftDriftGain;
         float r = dataR[i] * rightDriftGain;
 
-        // Filtración inductiva cruzada con inversión de fase sutil en agudos (crea profundidad 3D)
         float leakFromR = crosstalkBandPassR.processSample (r) * xtalkAmount;
         float leakFromL = crosstalkBandPassL.processSample (l) * xtalkAmount;
 
-        dataL[i] = l - leakFromR + (r * crosstalk * 0.015f);
-        dataR[i] = r - leakFromL + (l * crosstalk * 0.015f);
-    }
+        float sumL = (l - leakFromR + r * crosstalk * 0.04f) * preDriveGain;
+        float sumR = (r - leakFromL + l * crosstalk * 0.04f) * preDriveGain;
 
-    // 4. Etapa no lineal de transformadores / Op-Amps discretos (Oversampling 4x, cero compresión)
-    float preDriveGain = 1.0f + drive * 2.2f;
-    auto osBlock = oversampling->processSamplesUp (block);
-
-    for (size_t ch = 0; ch < osBlock.getNumChannels(); ++ch)
-    {
-        auto* osData = osBlock.getChannelPointer (ch);
-        for (size_t i = 0; i < osBlock.getNumSamples(); ++i)
+        if (topologyIdx == 0)
         {
-            float x = osData[i] * preDriveGain;
-
-            if (topologyIdx == 0)
-            {
-                // IRON CLASS-A: Armónicos pares cálidos (asimetría de transformador Marinair)
-                float asym = x + 0.11f * (x * x);
-                osData[i] = std::tanh (asym);
-            }
-            else if (topologyIdx == 1)
-            {
-                // DISCRETE PUNCH: Armónicos impares + cruce rápido (Op-Amp 2520)
-                osData[i] = x - 0.14f * (x * x * x) / (1.0f + 0.5f * x * x);
-                osData[i] = std::tanh (osData[i]);
-            }
-            else
-            {
-                // HYBRID AIR: Linealidad extendida con saturación ultrasuave de alto headroom
-                osData[i] = x / std::sqrt (1.0f + 0.45f * x * x);
-            }
+            sumL = std::tanh (sumL + 0.16f * (sumL * sumL));
+            sumR = std::tanh (sumR + 0.16f * (sumR * sumR));
         }
+        else if (topologyIdx == 1)
+        {
+            sumL = std::tanh (sumL - 0.15f * (sumL * sumL * sumL) / (1.0f + 0.5f * sumL * sumL));
+            sumR = std::tanh (sumR - 0.15f * (sumR * sumR * sumR) / (1.0f + 0.5f * sumR * sumR));
+        }
+        else
+        {
+            sumL = sumL / std::sqrt (1.0f + 0.55f * sumL * sumL);
+            sumR = sumR / std::sqrt (1.0f + 0.55f * sumR * sumR);
+        }
+
+        dataL[i] = sumL * totalOutGain;
+        dataR[i] = sumR * totalOutGain;
     }
-    oversampling->processSamplesDown (block);
 
-    // 5. Auto-Gain y volumen de salida
-    float autoComp = isAutoGain ? (1.0f / std::pow (preDriveGain, 0.72f)) : 1.0f;
-    buffer.applyGain (autoComp * output);
-
-    // 6. Medir salida L/R y flujo armónico para los LEDs del panel
     float outL = buffer.getRMSLevel (0, 0, numSamples);
     float outR = buffer.getRMSLevel (1, 0, numSamples);
     outputDbL.store (juce::Decibels::gainToDecibels (outL, -60.0f));
